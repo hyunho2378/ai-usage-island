@@ -3,27 +3,86 @@
 const { HttpError, fetchText, parseJson, clampPct } = require('./common.cjs');
 
 const BASE = 'https://gemini.google.com';
-const SIGNATURE = '2/dWbCvkVB0X16r9NPnxifeOAAqdCqMf0xeWvau9yPy7g=';
+// 구글이 Gemini 웹을 새로 배포할 때마다 조회 서명이 바뀐다. 아래 값은 마지막으로 확인한 값이고,
+// 평소에는 사용량 화면이 쓰는 스크립트에서 현재 서명을 직접 읽어 온다.
+const FALLBACK_SIGNATURE = '2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg=';
 const VARIABLES = JSON.stringify({
   g1Request: { entrypoints: ['GEMINI_USAGE_SETTINGS_UPGRADE_BANNER'] },
   workspaceRequest: { recommendationsForSurfaceRequests: [] },
 });
-const URL_USAGE =
-  `${BASE}/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery` +
-  `?query_signature=${encodeURIComponent(SIGNATURE)}&variables=${encodeURIComponent(VARIABLES)}`;
 const TIER = { TIER1: 'Pro', TIER2: 'Ultra' };
 
-async function usageInfo(ctx) {
-  const r = await fetchText(ctx, URL_USAGE, { headers: { accept: 'application/json', referer: `${BASE}/usage` } });
+let cachedSignature = '';
+
+function urlFor(signature) {
+  return (
+    `${BASE}/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery` +
+    `?query_signature=${encodeURIComponent(signature)}&variables=${encodeURIComponent(VARIABLES)}`
+  );
+}
+
+// 사용량 화면 페이지에서 스크립트 주소를 찾고, 그 스크립트 안의 UsagePageQuery 서명을 읽는다.
+async function discoverSignature(ctx) {
+  const page = await fetchText(ctx, `${BASE}/usage`, { headers: { accept: 'text/html' } });
+  const asset = /https:\/\/www\.gstatic\.com\/[^"'\s\\]*UsagePageSurface[^"'\s\\]*\.js/.exec(page.text);
+  if (!asset) return '';
+  const js = await fetchText(ctx, asset[0], { headers: { accept: '*/*' } });
+  const m = /id:`(2\/[A-Za-z0-9+/_=-]+)`[\s\S]{0,300}?name:`UsagePageQuery`/.exec(js.text);
+  return m ? m[1] : '';
+}
+
+// 응답 안 어디에 있든 사용률이 들어 있는 getUsageInfo 를 찾는다. 구글이 중간 이름(별칭)을 바꿔도 읽힌다.
+function findUsageInfo(node, depth = 0) {
+  if (!node || typeof node !== 'object' || depth > 12) return null;
+  const info = node.getUsageInfo;
+  if (info && Array.isArray(info.pools) && info.pools.some((p) => p && typeof p.percentageUsed === 'number')) return info;
+  for (const key of Object.keys(node)) {
+    const found = findUsageInfo(node[key], depth + 1);
+    if (found) return found;
+  }
+  return null;
+}
+
+async function request(ctx, signature) {
+  const r = await fetchText(ctx, urlFor(signature), { headers: { accept: 'application/json', referer: `${BASE}/usage` } });
   if (r.status === 401 || r.status === 403 || /^\s*</.test(r.text)) throw new HttpError(r.status || 401, 'auth');
   if (r.status >= 400) throw new HttpError(r.status, 'server');
   const results = parseJson(r.text);
   const list = Array.isArray(results) ? results : [results];
   const data = list.map((x) => x && x.data).find((d) => d && Object.prototype.hasOwnProperty.call(d, 'viewer'));
-  if (!data) throw new HttpError(200, 'parse');
+  // data 가 비어 있고 errors 만 있으면 서명이 낡은 것이다.
+  if (!data) throw new HttpError(200, 'stale');
   if (!data.viewer) throw new HttpError(200, 'auth');
-  const info = data.viewer.rpcs && data.viewer.rpcs.getUsageInfo;
-  if (!info || !Array.isArray(info.pools)) throw new HttpError(200, 'empty');
+  const info = findUsageInfo(data.viewer);
+  if (!info) throw new HttpError(200, 'empty');
+  return info;
+}
+
+async function usageInfo(ctx) {
+  const tried = new Set();
+  const attempt = async (signature) => {
+    if (!signature || tried.has(signature)) return null;
+    tried.add(signature);
+    try {
+      const info = await request(ctx, signature);
+      cachedSignature = signature;
+      return info;
+    } catch (e) {
+      if (e && e.kind === 'stale') return null;
+      throw e;
+    }
+  };
+  let info = await attempt(cachedSignature);
+  if (!info) {
+    let fresh = '';
+    try {
+      fresh = await discoverSignature(ctx);
+    } catch {
+      // 못 찾으면 마지막으로 확인한 값으로 시도한다
+    }
+    info = (await attempt(fresh)) || (await attempt(FALLBACK_SIGNATURE));
+  }
+  if (!info) throw new HttpError(200, 'parse');
   return info;
 }
 
